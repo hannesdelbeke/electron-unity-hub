@@ -1,0 +1,19 @@
+src/app.ts
+  s_84d2254eef22e0::t_9bca6fe1b0d34f 9,1444-1452,1458,1465,1997-2049,2054,2059-2064,2078-2080,2082-2088,2091-2092,2095-2097,2099,2102,2106-2109,2358-2359,2365,2400-2406,2409,2458,2473-2478,2539,2575-2576,2642,2672
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6fdc16bdc381d8f199f307a818d66da909f60280",
+  "prompts": {},
+  "sessions": {
+    "s_84d2254eef22e0": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "65d5b53a-e053-433c-9d5a-ee1d1e4a312d",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Hannes Delbeke <3758308+hannesdelbeke@users.noreply.github.com>"
+    }
+  }
+}
