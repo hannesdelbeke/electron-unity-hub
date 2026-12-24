@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import type { ProjectEntry, UnityInstall, VcsStatus } from "./types";
 
 type StoreMeta = {
+  autoSavedUnityExesCleared?: boolean;
   firstRunBootstrapDone?: boolean;
   disableRenderThrottling?: boolean;
   cloudProjects?: ProjectEntry[];
@@ -1440,20 +1441,28 @@ async function gitCommitAndPush(projectPath: string): Promise<{ ok: boolean; mes
     return { ok: false, message: "Commit & Push supports git projects only." };
   }
 
-  const addRes = await runWithResultTimeoutAsync("git", ["add", "-A"], projectPath, 60_000);
+  // The project can be a subfolder of a larger repo, only commit files inside the project.
+  // At the repo root we skip the pathspec, since git refuses a commit with a pathspec during a merge.
+  const prefixRes = await runWithResultTimeoutAsync("git", ["rev-parse", "--show-prefix"], projectPath, 10_000);
+  if (prefixRes.status !== 0) {
+    return { ok: false, message: compactMessage(prefixRes.stderr, "Failed to read the git repo.") };
+  }
+  const onlyProject = prefixRes.stdout ? ["--", "."] : [];
+
+  const addRes = await runWithResultTimeoutAsync("git", ["add", "-A", ...onlyProject], projectPath, 60_000);
   if (addRes.status !== 0) {
     const combined = `${addRes.stderr}\n${addRes.stdout}`;
     return { ok: false, message: compactMessage(combined, "Failed to stage changes. Close Unity and try again.") };
   }
 
-  const diffRes = await runWithResultTimeoutAsync("git", ["diff", "--cached", "--quiet"], projectPath, 10_000);
+  const diffRes = await runWithResultTimeoutAsync("git", ["diff", "--cached", "--quiet", ...onlyProject], projectPath, 10_000);
   if (diffRes.status === 0) {
     return { ok: true, message: "Nothing to commit." };
   }
 
   const stamp = new Date().toISOString().replace("T", " ").slice(0, 16);
   const commitMessage = `Update from Electron Unity Hub (${stamp} UTC)`;
-  const commitRes = await runWithResultTimeoutAsync("git", ["commit", "-m", commitMessage], projectPath, 60_000);
+  const commitRes = await runWithResultTimeoutAsync("git", ["commit", "-m", commitMessage, ...onlyProject], projectPath, 60_000);
   if (commitRes.status !== 0) {
     const combined = `${commitRes.stderr}\n${commitRes.stdout}`;
     return { ok: false, message: compactMessage(combined, "Commit failed.") };
@@ -1985,28 +1994,74 @@ function focusUnityWindow(project: ProjectEntry): FocusResult {
   return { ok: false, reason: "platform not supported for window focusing" };
 }
 
-function launchProject(project: ProjectEntry): {
+/** Start a Unity editor. Returns an error message, or an empty string if it started. */
+function spawnUnity(editorPath: string, args: string[]): Promise<string> {
+  // On macOS installs are stored as Unity.app, which is a folder. The executable is inside it.
+  const isAppBundle = /\.app[\\/]*$/i.test(editorPath);
+  const executable = isAppBundle ? path.join(editorPath, "Contents", "MacOS", "Unity") : editorPath;
+  return new Promise((resolve) => {
+    try {
+      const child = spawn(executable, args, { detached: true, stdio: "ignore" });
+      child.once("spawn", () => resolve(""));
+      child.on("error", (error) => resolve(String(error)));
+      child.unref();
+    } catch (error) {
+      resolve(String(error));
+    }
+  });
+}
+
+/** Find the installed editor for a Unity version, returns an empty string if it isn't installed. */
+function findUnityExe(unityVersion: string): string {
+  const version = unityVersion.trim().toLowerCase();
+  if (!version) {
+    return "";
+  }
+  const installs = getUnityInstalls().filter((install) => install.exists);
+  const exact = installs.find((install) => install.version.trim().toLowerCase() === version);
+  const compatible = installs.find((install) => {
+    const v = install.version.trim().toLowerCase();
+    return v.startsWith(version) || version.startsWith(v);
+  });
+  return exact?.path ?? compatible?.path ?? "";
+}
+
+/**
+ * Older versions of this app saved the editor they launched as if the user had picked it,
+ * so projects kept opening in that editor after an upgrade. Clear those once, if the version doesn't match.
+ */
+function clearAutoSavedUnityExes(store: StoreShape): StoreShape {
+  if (store.meta.autoSavedUnityExesCleared) {
+    return store;
+  }
+  const versions = new Map(getUnityInstalls().map((install) => [normalizePath(install.path), install.version]));
+  for (const project of store.projects) {
+    const installVersion = project.unityExe?.trim() ? versions.get(normalizePath(project.unityExe)) : undefined;
+    const projectVersion = detectUnityVersion(project.path) || project.unityVersion;
+    if (installVersion && installVersion.toLowerCase() !== projectVersion.trim().toLowerCase()) {
+      project.unityExe = "";
+    }
+  }
+  store.meta.autoSavedUnityExesCleared = true;
+  return store;
+}
+
+async function launchProject(project: ProjectEntry): Promise<{
   ok: boolean;
   message: string;
   focused?: boolean;
   resolvedUnityExe?: string;
-} {
+}> {
   if (!existsSync(project.path)) {
     return { ok: false, message: "Project path does not exist." };
   }
 
-  const projectVersion = project.unityVersion.trim().toLowerCase();
-  const existingExe = project.unityExe.trim();
-  let resolvedExe = existingExe;
-  if (!resolvedExe || !existsSync(resolvedExe)) {
-    const installs = getUnityInstalls().filter((install) => install.exists);
-    const exact = installs.find((install) => install.version.trim().toLowerCase() === projectVersion);
-    const compatible = installs.find((install) => {
-      const v = install.version.trim().toLowerCase();
-      return v.startsWith(projectVersion) || projectVersion.startsWith(v);
-    });
-    resolvedExe = exact?.path ?? compatible?.path ?? installs[0]?.path ?? "";
-  }
+  const unityVersion = detectUnityVersion(project.path) || project.unityVersion.trim();
+  const pickedExe = project.unityExe.trim();
+  const resolvedExe = pickedExe && existsSync(pickedExe) ? pickedExe : findUnityExe(unityVersion);
+  const notInstalledMessage = unityVersion
+    ? `Unity ${unityVersion} isn't installed. Install it with Unity Hub and try again.`
+    : "Can't launch, this project has no Unity version.";
 
   if (projectIsOpen(project.path)) {
     const focus = focusUnityWindow(project);
@@ -2020,58 +2075,38 @@ function launchProject(project: ProjectEntry): {
     }
     // Lockfile can be stale; proceed with launch if focus fails.
     const reason = focus.reason ? ` ${focus.reason}` : "";
-    try {
-      if (!resolvedExe || !existsSync(resolvedExe)) {
-        return {
-          ok: false,
-          message: `Project appears open, but focus failed.${reason} Unity executable is not set or does not exist.`.trim(),
-          focused: false,
-          resolvedUnityExe: resolvedExe,
-        };
-      }
-      spawn(resolvedExe, ["-projectPath", project.path], { detached: true, stdio: "ignore" }).unref();
-      return {
-        ok: true,
-        message: `Project appears open, but focus failed.${reason} Attempting launch.`.trim(),
-        focused: false,
-        resolvedUnityExe: resolvedExe,
-      };
-    } catch (error) {
-      return {
-        ok: false,
-        message: `Project appears open, but focus failed.${reason} Failed to launch: ${String(error)}`.trim(),
-        focused: false,
-        resolvedUnityExe: resolvedExe,
-      };
+    const failed = `Project appears open, but focus failed.${reason}`;
+    if (!resolvedExe) {
+      return { ok: false, message: `${failed} ${notInstalledMessage}`, focused: false };
     }
-  }
-
-  if (!resolvedExe || !existsSync(resolvedExe)) {
-    return { ok: false, message: "Unity executable is not set or does not exist." };
-  }
-
-  try {
-    spawn(resolvedExe, ["-projectPath", project.path], { detached: true, stdio: "ignore" }).unref();
+    const error = await spawnUnity(resolvedExe, ["-projectPath", project.path]);
     return {
-      ok: true,
-      message: "Launched Unity project.",
+      ok: !error,
+      message: error ? `${failed} Failed to launch: ${error}` : `${failed} Attempting launch.`,
+      focused: false,
       resolvedUnityExe: resolvedExe,
     };
-  } catch (error) {
-    return { ok: false, message: `Failed to launch: ${String(error)}` };
   }
+
+  if (!resolvedExe) {
+    return { ok: false, message: notInstalledMessage };
+  }
+
+  const error = await spawnUnity(resolvedExe, ["-projectPath", project.path]);
+  if (error) {
+    return { ok: false, message: `Failed to launch: ${error}` };
+  }
+  return { ok: true, message: "Launched Unity project.", resolvedUnityExe: resolvedExe };
 }
 
-function launchUnityEditor(editorPath: string): { ok: boolean; message: string } {
+async function launchUnityEditor(editorPath: string): Promise<{ ok: boolean; message: string }> {
   if (!existsSync(editorPath)) {
     return { ok: false, message: "Unity editor path does not exist." };
   }
-  try {
-    spawn(editorPath, [], { detached: true, stdio: "ignore" }).unref();
-    return { ok: true, message: "Launched Unity editor." };
-  } catch (error) {
-    return { ok: false, message: `Failed to launch editor: ${String(error)}` };
-  }
+  const error = await spawnUnity(editorPath, []);
+  return error
+    ? { ok: false, message: `Failed to launch editor: ${error}` }
+    : { ok: true, message: "Launched Unity editor." };
 }
 
 function browseToPath(targetPath: string): { ok: boolean; message: string } {
@@ -2320,14 +2355,14 @@ function getCloudProjects(): ProjectEntry[] {
 }
 
 async function refreshCloudProjectMetadata(force = false): Promise<ProjectEntry[]> {
-  const store = loadStore();
-  const current = store.meta.cloudProjects ?? [];
+  const { meta: storedMeta } = loadStore();
+  const current = storedMeta.cloudProjects ?? [];
   if (current.length === 0) {
     return [];
   }
 
   const now = Date.now();
-  const lastRefreshed = Date.parse(store.meta.cloudMetaRefreshedIso ?? "");
+  const lastRefreshed = Date.parse(storedMeta.cloudMetaRefreshedIso ?? "");
   const isFresh = Number.isFinite(lastRefreshed) && (now - lastRefreshed) < 10 * 60 * 1000;
   if (!force && isFresh) {
     return current;
@@ -2362,10 +2397,16 @@ async function refreshCloudProjectMetadata(force = false): Promise<ProjectEntry[
     6,
   );
 
-  store.meta.cloudProjects = updated;
+  // Load again, the user can change projects while we wait for the network. Only update the fetched fields.
+  const store = loadStore();
+  const updatedById = new Map(updated.map((item) => [item.id, item]));
+  store.meta.cloudProjects = (store.meta.cloudProjects ?? []).map((item) => {
+    const fresh = updatedById.get(item.id);
+    return fresh ? { ...item, lastOpenedIso: fresh.lastOpenedIso, repoSizeBytes: fresh.repoSizeBytes } : item;
+  });
   store.meta.cloudMetaRefreshedIso = new Date().toISOString();
   saveStore(store);
-  return updated;
+  return store.meta.cloudProjects;
 }
 
 function setCloudProjects(projects: ProjectEntry[]): ProjectEntry[] {
@@ -2414,7 +2455,7 @@ async function cloneCloudProject(projectId: string, targetDir: string): Promise<
 
   const cloneResult = await cloneRepository(cloudProject.cloneUrl, targetPath, "");
   if (!cloneResult.ok) {
-    return { ok: false, message: cloneResult.message, projects: store.projects };
+    return { ok: false, message: cloneResult.message, projects: loadStore().projects };
   }
 
   const created: ProjectEntry = {
@@ -2429,10 +2470,12 @@ async function cloneCloudProject(projectId: string, targetDir: string): Promise<
     cloneUrl: cloudProject.cloneUrl ?? "",
   };
 
-  store.projects.push(created);
-  store.meta.cloudProjects = cloudProjects.filter((item) => item.id !== projectId);
-  saveStore(store);
-  return { ok: true, message: "Cloud project cloned and added.", projects: store.projects };
+  // Load again, the user can change projects while we wait for the clone.
+  const latest = loadStore();
+  latest.projects.push(created);
+  latest.meta.cloudProjects = (latest.meta.cloudProjects ?? []).filter((item) => item.id !== projectId);
+  saveStore(latest);
+  return { ok: true, message: "Cloud project cloned and added.", projects: latest.projects };
 }
 
 function removeMissingProjects(): { removed: number; remaining: number } {
@@ -2493,7 +2536,7 @@ app.whenReady().then(() => {
   }
 
   const store = loadStore();
-  const bootstrapped = bootstrapFromHubOnFirstRun(store);
+  const bootstrapped = clearAutoSavedUnityExes(bootstrapFromHubOnFirstRun(store));
   saveStore(bootstrapped);
 
   ipcMain.handle("projects:get", () => getNormalizedLocalProjects());
@@ -2529,12 +2572,11 @@ app.whenReady().then(() => {
   ipcMain.handle("vcs:gitPull", (_event, projectPath: string) => gitPull(projectPath));
   ipcMain.handle("project:isOpen", (_event, projectPath: string) => projectIsOpen(projectPath));
   ipcMain.handle("unity:installs", () => getUnityInstalls());
-  ipcMain.handle("unity:launchOrFocus", (_event, project: ProjectEntry) => {
-    const result = launchProject(project);
+  ipcMain.handle("unity:launchOrFocus", async (_event, project: ProjectEntry) => {
+    const result = await launchProject(project);
     if (result.ok && !result.focused) {
       const updated = {
         ...project,
-        unityExe: result.resolvedUnityExe || project.unityExe,
         lastOpenedIso: new Date().toISOString(),
       };
       upsertProject(updated);
@@ -2596,8 +2638,8 @@ app.whenReady().then(() => {
       };
     }
     try {
-      const existing = getCloudProjects().filter((project) => !project.id.startsWith("github:"));
       const cloud = await discoverUnityCloudProjects(token);
+      const existing = getCloudProjects().filter((project) => !project.id.startsWith("github:"));
       const persisted = setCloudProjects([...existing, ...cloud]);
       await refreshCloudProjectMetadata(true);
       return { ok: true, message: `Discovered ${cloud.length} GitHub cloud Unity projects.`, projects: persisted };
@@ -2626,8 +2668,8 @@ app.whenReady().then(() => {
       };
     }
     try {
-      const existing = getCloudProjects().filter((project) => !project.id.startsWith("gitlab:"));
       const cloud = await discoverUnityGitLabCloudProjects(token);
+      const existing = getCloudProjects().filter((project) => !project.id.startsWith("gitlab:"));
       const persisted = setCloudProjects([...existing, ...cloud]);
       await refreshCloudProjectMetadata(true);
       return { ok: true, message: `Discovered ${cloud.length} GitLab cloud Unity projects.`, projects: persisted };
